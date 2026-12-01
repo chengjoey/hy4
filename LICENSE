@@ -1,0 +1,49 @@
+MIT License
+
+Copyright (c) 2026 chengjoey
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+--------------------------------------------------------------------
+Third-party components
+
+hy4 builds upon the following open-source software components, each of
+which remains licensed under its original license (MIT). If you believe an
+attribution below is wrong, please open an issue.
+
+1. llama.cpp / ggml
+Copyright (c) 2023-2026 The ggml authors
+You may obtain the source code and detailed information about this component at https://github.com/ggml-org/llama.cpp.
+Used in hy4: the IQ2_XS grid table (src/model/hy4_iq2xs_tables.h, extracted from ggml/src/ggml-common.h); the Unicode category tables (src/model/hy4_unicode_flags.h, generated from src/unicode-data.cpp by tools/gen_unicode_flags.py); the block layouts and reference dequantization algorithms of ggml/src/ggml-quants.c (src/model/hy4_dequant.h, src/cuda/hy4_cuda_dequant.cu); the BPE pre-tokenization and tokenizer logic of src/llama-vocab.cpp and src/unicode.cpp (src/model/hy4_tokenizer.c); the GGUF format constants and the hy_v4 graph (src/models/hy-v4.cpp), used as the numerical reference for the CPU and CUDA forward passes.
+
+2. ds4
+Copyright (c) 2026 The ds4.c authors
+You may obtain the source code and detailed information about this component at https://github.com/antirez/ds4.
+Used in hy4: the GGUF loader structure (src/model/hy4_gguf.c, ported from ds4.c), the SSD expert-streaming budget math (src/stream/hy4_ssd.c, derived from ds4_ssd.c), and the GPU contract and kernel patterns of ds4_gpu.h / ds4_cuda.cu (src/cuda/hy4_gpu.h, src/cuda/hy4_cuda_kernels.cuh, src/stream/hy4_cuda_stream.cu).
+
+3. Strata
+Copyright (c) 2026 Niko1221 and the Strata contributors
+You may obtain the source code and detailed information about this component at https://github.com/Niko1221/Strata.
+Used in hy4: its vendored llama.cpp fork (third_party/llama.cpp) is the reference implementation of the hy_v4 architecture that the hy4 tensor mapping, tests and tools are checked against; tools/make_synthetic_gguf.py and tools/verify_chat_template.py use its gguf-py and llama-tokenize at run time. No Strata source file is included.
+
+hy4 does not include any model weights. The Hy4 / Hy4-preview model weights
+are distributed separately by Tencent under their own license (Tencent Hy
+License); see the model repositories on Hugging Face.

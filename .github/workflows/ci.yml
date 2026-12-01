@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: CPU build + model-free tests (${{ matrix.cc }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        run: make CC=${{ matrix.cc }} CFLAGS="-O2 -g -Wall -Wextra -Werror -std=c11 -D_GNU_SOURCE" test
+      - name: Shell syntax
+        run: for f in tools/*.sh bench/*.sh tests/*.sh; do bash -n "$f"; done
+      - name: Python syntax
+        run: python3 -m py_compile tools/*.py
+
+  cuda-compile:
+    name: CUDA compile check (sm_75, no GPU)
+    runs-on: ubuntu-22.04
+    container: nvidia/cuda:12.2.2-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install make
+        run: apt-get update && apt-get install -y --no-install-recommends make
+      - name: Build hy4 and the dequant parity checker
+        run: make cuda tests/test_cuda_dequant

@@ -1,0 +1,25 @@
+# build outputs
+/build/
+*.o
+/hy4
+/hy4-cpu-smoketest
+/tests/test_cuda_dequant
+/tests/test_stream_layout
+/tests/test_env
+/tests/test_dequant
+__pycache__/
+*.dSYM/
+.DS_Store
+
+# model weights and generated fixtures
+/models/
+tests/data/*.gguf
+
+# local-only: raw logs and old notes, IDE files
+/archive/
+/.idea/
+
+# machine-local config and assistant workspace (never commit: may hold
+# host names, SSH details and local paths)
+/.hy4env
+/.workbuddy/

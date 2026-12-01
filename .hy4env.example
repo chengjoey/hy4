@@ -1,0 +1,36 @@
+# Machine-local settings for tools/hy4chat.sh, bench/*.sh and
+# tests/dequant_parity.sh. Copy to .hy4env (git-ignored) and edit; never
+# commit the copy. The shell scripts source it; for tools/*.py run
+# `. ./.hy4env` first.
+
+# Directory holding the GGUF: one single-file GGUF (the official
+# AngelSlim/Hy4-GGUF `Hy4-IQ2.gguf`) or a complete split set (e.g. the 39
+# Hy4-preview IQ2_XS shards). Default: <repo>/models/hy4-iq2.
+#export HY4_MODEL_DIR=/path/to/hy4-iq2
+
+# Explicit GGUF path; overrides HY4_MODEL_DIR. Handy for reproducing the
+# preview-era numbers in docs/PERFORMANCE.md.
+#export HY4_MODEL=/path/to/Hy4-preview-IQ2_XS-00001-of-00039.gguf
+
+# Chat daemon pid/log directory, port, and optional relaxed-precision fast mode
+# (~1.7x faster prefill & ~2.6x faster decode via sm_75 __dp4a + adaptive MoE;
+# leave unset/0 for the default 0-ULP bit-exact path).
+#export HY4_CHAT_RUN_DIR=/tmp/hy4chat
+#export HY4_CHAT_PORT=18890
+#export HY4_FAST=1
+
+# Optional Host RAM L2 compressed expert cache (GiB, 0-ULP bit-exact; complements
+# Linux OS page cache with lfu_cyc hot-expert pinning, e.g. 12 on a 60 GiB pod).
+#export HY4_HOST_EXPERT_CACHE_GIB=12
+
+# Optional AoS packed routed-expert sidecar created by:
+#   ./hy4 --pack-experts MODEL MODEL.hy4pack
+# tools/hy4chat.sh auto-enables MODEL.hy4pack if present next to the GGUF.
+#export HY4_EXPERT_PACK=/path/to/Hy4-IQ2.gguf.hy4pack
+
+# Optional lossless Prompt Lookup speculative decoding (greedy mode, default
+# min_ngram=4, draft_k=3; best for verbatim-copy / code-edit workloads).
+#export HY4_SPEC_LOOKUP=1
+
+# Strata's vendored llama.cpp (gguf-py, llama-tokenize) for tools/*.py.
+#export LLAMA_CPP_DIR=/path/to/Strata/third_party/llama.cpp
