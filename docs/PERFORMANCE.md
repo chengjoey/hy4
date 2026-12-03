@@ -225,3 +225,12 @@ three 0-ULP bit-exact opt-in capabilities were added:
   Prompt Lookup achieved **100.0% acceptance (`20/20`, `avg_step=3.86`)** and a
   **1.30x lossless speedup** (`12.17 -> 9.39 s/token`, best sweep `8.17 s/token`)
   even under cold storage.
+- **Zero-blocking merged cross-layer speculation (2026-12-03)**:
+  removed the `freq >= 2` victim block that stalled router speculation after
+  token 3 and merged remaining layer misses directly into the in-flight worker
+  pool (skipping early drain in `prefetch_finish(false)`). This raised active
+  speculation from `159` -> **`2,099` calls** (`97.1%` precision at `TOPK=2`)
+  while dropping `spec_wait` from `38.1-62.2 s` -> **`0.00 s`** (`-21%` to
+  `-32%` decode wall time in the same midday storage window: `5.82-6.67` ->
+  **`4.51 s/token`**, min **`2.76 s/token`** with `HY4_EXPERT_CACHE_GIB=6.0`
+  [`366` slots, peak VRAM `14,337 MiB`] + `HY4_HOST_EXPERT_CACHE_GIB=12`).

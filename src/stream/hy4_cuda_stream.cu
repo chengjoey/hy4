@@ -1483,8 +1483,12 @@ void hy4_stream_worker_pool::worker_loop() {
             seen = gen;
         }
         for (;;) {
-            size_t k = next_idx.fetch_add(1);
-            if (k >= n_jobs) break;
+            size_t k;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (next_idx >= n_jobs) break;
+                k = next_idx++;
+            }
             stream_load_job_run(jobs[k], table, pin_base ? &pin_base[k] : NULL);
             {
                 std::lock_guard<std::mutex> lk(mu);
@@ -1554,6 +1558,15 @@ extern "C" void hy4_gpu_stream_expert_cache_reset_route_hotness(void) {
     g_slot_by_gate.clear();
     g_clock = 1;
 }
+
+static struct {
+    bool active = false;
+    hy4_gpu_stream_expert_table table;
+    std::vector<hy4_stream_job> jobs;
+    size_t group_base = 0;
+    uint64_t gu_bytes = 0, dn_bytes = 0;
+    uint64_t stamp = 0;
+} g_speculate;
 
 static void stream_speculate_finish(bool cancel, bool *queued_h2d_out = NULL);
 
@@ -1919,8 +1932,20 @@ extern "C" int hy4_gpu_stream_expert_cache_begin_selected_load(
     if (table->gate_fd < 0 || table->up_fd < 0 || table->down_fd < 0) return 0;
     if (table->gate_expert_bytes == 0 || table->down_expert_bytes == 0) return 0;
 
+    stream_load_config();
+    const bool can_merge_spec =
+        g_speculate.active && g_raw_loader_active && g_cache_reuse_active &&
+        g_stream_thread_pool && g_stream_pinned && g_pinned_alloc_ok &&
+        g_speculate.table.layer == table->layer &&
+        g_speculate.table.gate_fd == table->gate_fd &&
+        g_speculate.gu_bytes == table->gate_expert_bytes &&
+        g_speculate.dn_bytes == table->down_expert_bytes &&
+        (g_speculate.jobs.size() + (size_t)n_selected <= g_stream_threads);
+
     bool spec_queued_h2d = false;
-    stream_speculate_finish(false, &spec_queued_h2d);
+    if (!can_merge_spec) {
+        stream_speculate_finish(false, &spec_queued_h2d);
+    }
 
     /* Deduplicate (several selected tokens in a batch may pick the same
      * expert) - mirrors ds4's expert_to_slot/unique construction. */
@@ -1969,23 +1994,36 @@ extern "C" int hy4_gpu_stream_expert_cache_begin_selected_load(
         uint64_t gate = table->gate_offset + (uint64_t)unique[i] * table->gate_expert_bytes;
         const uint64_t key = stream_slot_key(gate, table->gate_fd, table->layer);
         auto it = g_slot_by_gate.find(key);
-        if (it == g_slot_by_gate.end()) continue;
-        hy4_stream_slot &slot = g_slots[it->second];
-        uint64_t up = table->up_offset + (uint64_t)unique[i] * table->gate_expert_bytes;
-        uint64_t down = table->down_offset + (uint64_t)unique[i] * table->down_expert_bytes;
-        /* fd + layer are part of the identity: shard-relative offsets are
-         * reused across layers in a real multi-shard GGUF. */
-        if (slot.gate != gate || slot.up != up || slot.down != down ||
-            (!g_legacy_cache_key &&
-             (slot.gate_fd != table->gate_fd || slot.layer != table->layer))) {
-            slot.used = 0; slot.speculated = false; g_slot_by_gate.erase(it); continue;
+        if (it != g_slot_by_gate.end()) {
+            hy4_stream_slot &slot = g_slots[it->second];
+            uint64_t up = table->up_offset + (uint64_t)unique[i] * table->gate_expert_bytes;
+            uint64_t down = table->down_offset + (uint64_t)unique[i] * table->down_expert_bytes;
+            if (slot.gate != gate || slot.up != up || slot.down != down ||
+                (!g_legacy_cache_key &&
+                 (slot.gate_fd != table->gate_fd || slot.layer != table->layer))) {
+                slot.used = 0; slot.speculated = false; g_slot_by_gate.erase(it);
+            } else {
+                if (slot.speculated) {
+                    g_t_spec_hits++;
+                    slot.speculated = false;
+                }
+                slot_for_unique[i] = (int32_t)it->second;
+                slot.used = stamp;
+                continue;
+            }
         }
-        if (slot.speculated) {
-            g_t_spec_hits++;
-            slot.speculated = false;
+        if (can_merge_spec) {
+            uint64_t up = table->up_offset + (uint64_t)unique[i] * table->gate_expert_bytes;
+            uint64_t down = table->down_offset + (uint64_t)unique[i] * table->down_expert_bytes;
+            for (const hy4_stream_job &sj : g_speculate.jobs) {
+                if (sj.gate == gate && sj.up == up && sj.down == down) {
+                    g_t_spec_hits++;
+                    slot_for_unique[i] = (int32_t)sj.victim;
+                    g_slots[sj.victim].used = stamp;
+                    break;
+                }
+            }
         }
-        slot_for_unique[i] = (int32_t)it->second;
-        slot.used = stamp;
     }
 
     /* reserve a victim slot for EVERY miss up front (used=stamp
@@ -2016,9 +2054,10 @@ extern "C" int hy4_gpu_stream_expert_cache_begin_selected_load(
         if (n_miss) {
             const uint32_t N = g_cycle_layers ? g_cycle_layers : 1;
             lfu_order.reserve(g_slots.size());
+            const uint64_t protect_stamp = can_merge_spec ? g_speculate.stamp : stamp;
             for (uint32_t j = 0; j < g_slots.size(); j++) {
                 const hy4_stream_slot &sl = g_slots[j];
-                if (sl.used >= stamp) continue;
+                if (sl.used >= protect_stamp) continue;
                 uint64_t score;
                 if (sl.used == 0 || sl.layer >= N) {
                     score = UINT64_MAX;
@@ -2044,12 +2083,13 @@ extern "C" int hy4_gpu_stream_expert_cache_begin_selected_load(
         if (slot_for_unique[i] >= 0) continue;
         uint32_t victim = UINT32_MAX;
         if (g_policy_lfu_cyc) {
+            const uint64_t protect_stamp = can_merge_spec ? g_speculate.stamp : stamp;
             while (lfu_next < lfu_order.size() && victim == UINT32_MAX) {
                 const uint32_t j = lfu_order[lfu_next++].second;
-                if (g_slots[j].used < stamp) victim = j;
+                if (g_slots[j].used < protect_stamp) victim = j;
             }
         } else {
-            uint64_t oldest = stamp;
+            uint64_t oldest = can_merge_spec ? g_speculate.stamp : stamp;
             for (uint32_t j = 0; j < g_slots.size(); j++) {
                 if (g_slots[j].used < oldest) { oldest = g_slots[j].used; victim = j; if (!oldest) break; }
             }
@@ -2107,7 +2147,129 @@ extern "C" int hy4_gpu_stream_expert_cache_begin_selected_load(
     }
 #endif
 
-    if (!parallel) {
+    if (can_merge_spec) {
+        /* Non-blocking merged speculation + miss wave: append this layer's
+         * remaining misses straight into the in-flight worker pool so all
+         * spec and miss preads run concurrently with ZERO spec_wait barrier. */
+        const size_t n_spec = g_speculate.jobs.size();
+        const size_t n_miss = misses.size();
+        const size_t total = n_spec + n_miss;
+        const size_t group_base = g_speculate.group_base;
+        const uint64_t gu_bytes = g_layout.gate.raw_bytes;
+        const uint64_t dn_bytes = table->down_expert_bytes;
+        const bool tc_q4k = g_transcode_q4k_active && table->down_type == HY4_TENSOR_Q6_K;
+        if (tc_q4k && !stream_transcode_buf_ensure(dn_bytes)) {
+            stream_speculate_finish(true, NULL);
+            return 0;
+        }
+        if (n_miss > 0 && (any_evicted || g_need_stream0_fence)) {
+            if (!stream_fence_upload_after_stream0()) {
+                stream_speculate_finish(true, NULL);
+                return 0;
+            }
+        }
+        for (size_t k = 0; k < n_miss; k++) {
+            hy4_stream_pin_buf &pb = g_pin_pool[group_base + n_spec + k];
+            if (!pb.in_flight) continue;
+            uint64_t w0 = stream_now_us();
+            cudaError_t ce = cudaEventSynchronize(pb.ev);
+            g_t_pin_wait_us += stream_now_us() - w0;
+            if (ce != cudaSuccess) { failed = 1; break; }
+            pb.in_flight = false;
+        }
+        if (!failed && n_miss > 0) {
+            if (misses.size() > 1) {
+                std::sort(misses.begin(), misses.end(),
+                          [](const hy4_stream_miss &a, const hy4_stream_miss &b) {
+                              return a.gate != b.gate ? a.gate < b.gate : a.uniq_idx < b.uniq_idx;
+                          });
+            }
+            for (size_t k = 0; k < n_miss; k++) {
+                hy4_stream_job j;
+                j.uniq_idx = misses[k].uniq_idx;
+                j.victim   = misses[k].victim;
+                j.expert_id = misses[k].expert_id;
+                j.gate = misses[k].gate; j.up = misses[k].up; j.down = misses[k].down;
+                j.g = j.u = j.d = NULL; j.ok = 0; j.owned = 0; j.drop_pagecache = 0;
+                g_speculate.jobs.push_back(j);
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_worker_pool.mu);
+                g_worker_pool.n_jobs = total;
+                g_worker_pool.gen++;
+            }
+            g_worker_pool.cv_work.notify_all();
+        }
+        const size_t drain_n = failed ? n_spec : total;
+        size_t consumed = 0;
+        std::vector<size_t> local_ready;
+        local_ready.reserve(drain_n);
+        while (consumed < drain_n) {
+            local_ready.clear();
+            {
+                std::unique_lock<std::mutex> lk(g_worker_pool.mu);
+                g_worker_pool.cv_done.wait(lk, [&]() {
+                    return !g_worker_pool.ready_queue.empty();
+                });
+                local_ready.swap(g_worker_pool.ready_queue);
+            }
+            for (size_t idx : local_ready) {
+                consumed++;
+                if (failed) continue;
+                hy4_stream_job &j = g_speculate.jobs[idx];
+                if (!j.ok || j.victim >= g_slots.size()) {
+                    if (idx >= n_spec || (j.victim < g_slots.size() && g_slots[j.victim].used == stamp))
+                        failed = 1;
+                    if (j.victim < g_slots.size()) {
+                        hy4_stream_slot &sl = g_slots[j.victim];
+                        sl.used = 0; sl.gate = sl.up = sl.down = 0;
+                        sl.gate_fd = -1; sl.layer = UINT32_MAX; sl.speculated = false;
+                    }
+                    continue;
+                }
+                char *gdst = (char *)stream_raw_slot_ptr(g_raw_gate_cache, j.victim, g_layout.gate.raw_stride);
+                char *udst = (char *)stream_raw_slot_ptr(g_raw_up_cache,   j.victim, g_layout.up.raw_stride);
+                char *ddst = (char *)stream_raw_slot_ptr(g_raw_down_cache, j.victim, g_layout.down.raw_stride);
+                uint64_t h0 = stream_now_us();
+                bool copy_ok =
+                    cudaMemcpyAsync(gdst, j.g, (size_t)gu_bytes, cudaMemcpyHostToDevice, g_upload_stream) == cudaSuccess &&
+                    cudaMemcpyAsync(udst, j.u, (size_t)gu_bytes, cudaMemcpyHostToDevice, g_upload_stream) == cudaSuccess;
+                if (copy_ok) {
+                    if (tc_q4k) {
+                        copy_ok = cudaMemcpyAsync(g_transcode_dev, j.d, (size_t)dn_bytes, cudaMemcpyHostToDevice, g_upload_stream) == cudaSuccess &&
+                                  hy4_cuda_dequant_transcode_q6k_to_q4k(g_transcode_dev, (uint8_t *)ddst, table->down_elements, g_upload_stream) == 0;
+                    } else {
+                        copy_ok = cudaMemcpyAsync(ddst, j.d, (size_t)dn_bytes, cudaMemcpyHostToDevice, g_upload_stream) == cudaSuccess;
+                    }
+                }
+                if (copy_ok) {
+                    hy4_stream_pin_buf &pb = g_pin_pool[group_base + idx];
+                    copy_ok = cudaEventRecord(pb.ev, g_upload_stream) == cudaSuccess;
+                    if (copy_ok) pb.in_flight = true;
+                }
+                g_t_h2d_enqueue_us += stream_now_us() - h0;
+                if (!copy_ok) { failed = 1; continue; }
+                hy4_stream_slot &slot = g_slots[j.victim];
+                slot.gate = j.gate; slot.up = j.up; slot.down = j.down;
+                slot.gate_fd = table->gate_fd; slot.layer = table->layer;
+                slot.speculated = false;
+                if (idx >= n_spec) {
+                    slot.used = stamp;
+                    slot_for_unique[j.uniq_idx] = (int32_t)j.victim;
+                } else {
+                    if (slot.used < stamp) slot.used = g_speculate.stamp;
+                }
+                g_slot_by_gate[stream_slot_key(j.gate, table->gate_fd, table->layer)] = j.victim;
+                stream_raw_key_publish(j.victim, j.gate, j.up, j.down);
+            }
+        }
+        g_speculate.active = false;
+        g_speculate.jobs.clear();
+        pinned_used = true;
+        g_pin_groups_used = (uint32_t)g_stream_pin_groups;
+        g_t_jobs += total;
+        g_t_batches++;
+    } else if (!parallel) {
         if (!misses.empty() && !g_raw_loader_active && table->gate_type == HY4_TENSOR_F32 &&
             (any_evicted || g_need_stream0_fence)) {
             if (!stream_fence_upload_after_stream0()) return 0;
@@ -2565,7 +2727,7 @@ static void *prefetch_thread_main(void *) {
 }
 
 extern "C" void hy4_gpu_stream_expert_cache_prefetch_finish(bool cancel) {
-    stream_speculate_finish(cancel, NULL);
+    if (cancel) stream_speculate_finish(true, NULL);
     auto &p = g_prefetch;
     if (p.active) {
         pthread_join(p.thread, NULL);
@@ -2701,15 +2863,6 @@ extern "C" int hy4_gpu_stream_expert_cache_prefetch(
  * Cross-layer router-driven speculative expert prefetch (main-thread metadata
  * + background worker-pool pread + async H2D commit on finish).
  * --------------------------------------------------------------------------- */
-static struct {
-    bool active = false;
-    hy4_gpu_stream_expert_table table;
-    std::vector<hy4_stream_job> jobs;
-    size_t group_base = 0;
-    uint64_t gu_bytes = 0, dn_bytes = 0;
-    uint64_t stamp = 0;
-} g_speculate;
-
 static void stream_speculate_finish(bool cancel, bool *queued_h2d_out) {
     if (queued_h2d_out) *queued_h2d_out = false;
     if (!g_speculate.active) return;
@@ -2854,8 +3007,10 @@ extern "C" int hy4_gpu_stream_expert_cache_speculate(
         } else if (g_policy_lfu_cyc) {
             auto f = g_expert_freq.find(stream_slot_key(sl.gate, sl.gate_fd, sl.layer));
             const uint64_t freq = f == g_expert_freq.end() ? 0 : f->second;
-            if (freq >= 2) continue; /* never let speculation evict recurring hot experts */
             const uint64_t dist = (uint64_t)((sl.layer + N - next->layer - 1) % N);
+            /* Prefer freq<2 slots first (bit 62), then farthest-layer / lowest-freq
+             * slots (identical to begin_selected_load's lfu_cyc victim order), so
+             * cross-layer speculation stays active after the cache warms up. */
             score = ((uint64_t)(freq < 2) << 62) | (dist << 32) |
                     (uint64_t)(0xFFFFFFFFull - (freq > 0xFFFFFFFFull ? 0xFFFFFFFFull : freq));
         } else {
@@ -2891,7 +3046,9 @@ extern "C" int hy4_gpu_stream_expert_cache_speculate(
     g_speculate.dn_bytes = next->down_expert_bytes;
     g_speculate.group_base = group_base;
     g_speculate.stamp = spec_stamp;
-    g_speculate.jobs.assign(n_take, hy4_stream_job{0, 0, -1, 0, 0, 0, NULL, NULL, NULL, 0, 0, 0});
+    g_speculate.jobs.clear();
+    g_speculate.jobs.reserve(T);
+    g_speculate.jobs.resize(n_take, hy4_stream_job{0, 0, -1, 0, 0, 0, NULL, NULL, NULL, 0, 0, 0});
 
     for (size_t k = 0; k < n_take; k++) {
         const uint32_t victim = cand[k].second;
