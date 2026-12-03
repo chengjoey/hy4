@@ -1244,6 +1244,13 @@ struct hy4_host_l2_cache {
         init_done = false;
     }
 
+    bool has_key(uint64_t key) {
+        if (!enabled) return false;
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = by_key.find(key);
+        return it != by_key.end() && it->second < slots.size() && slots[it->second].valid;
+    }
+
     int try_read(uint64_t key, int gate_fd, uint32_t layer,
                  uint64_t gate, uint64_t up, uint64_t down,
                  uint64_t raw_gu, uint64_t raw_d,
@@ -3141,13 +3148,20 @@ extern "C" uint32_t hy4_gpu_stream_expert_cache_has_batch(
             }
         }
         if (spec_for_table) {
+            bool matched_spec = false;
             for (const hy4_stream_job &sj : g_speculate.jobs) {
                 if (sj.gate == gate && sj.up == up && sj.down == down) {
                     hit_out[i] = 1;
                     hits++;
+                    matched_spec = true;
                     break;
                 }
             }
+            if (matched_spec) continue;
+        }
+        if (g_host_l2.has_key(stream_slot_key(gate, table->gate_fd, table->layer))) {
+            hit_out[i] = 2; /* Host RAM L2 hit: 0 disk I/O */
+            hits++;
         }
     }
     return hits;
@@ -3173,11 +3187,22 @@ extern "C" void hy4_gpu_stream_expert_cache_fadvise(
     if (!table || !predicted_ids || !n_predicted) return;
     if (table->gate_fd < 0 || table->up_fd < 0 || table->down_fd < 0) return;
     if (!table->gate_expert_bytes || !table->down_expert_bytes) return;
+    stream_pack_init();
     for (uint32_t i = 0; i < n_predicted; i++) {
         const int32_t e = predicted_ids[i];
         if (e < 0 || (uint32_t)e >= table->n_total_expert) continue;
         const uint64_t gate = table->gate_offset + (uint64_t)e * table->gate_expert_bytes;
-        if (g_slot_by_gate.count(stream_slot_key(gate, table->gate_fd, table->layer))) continue;
+        const uint64_t key  = stream_slot_key(gate, table->gate_fd, table->layer);
+        if (g_slot_by_gate.count(key) || g_host_l2.has_key(key)) continue;
+        if (g_pack_fd >= 0 && table->layer < g_pack_n_layers && (uint32_t)e < g_pack_n_experts) {
+            const hy4_pack_entry &pe = g_pack_entries[(size_t)table->layer * g_pack_n_experts + (size_t)e];
+            if (pe.offset > 0 && pe.gate_bytes == table->gate_expert_bytes &&
+                pe.down_bytes == table->down_expert_bytes) {
+                const uint64_t total = (uint64_t)pe.gate_bytes + pe.up_bytes + pe.down_bytes;
+                (void)posix_fadvise(g_pack_fd, (off_t)pe.offset, (off_t)total, POSIX_FADV_WILLNEED);
+                continue;
+            }
+        }
         const uint64_t up   = table->up_offset   + (uint64_t)e * table->gate_expert_bytes;
         const uint64_t down = table->down_offset + (uint64_t)e * table->down_expert_bytes;
         (void)posix_fadvise(table->gate_fd, (off_t)gate, (off_t)table->gate_expert_bytes, POSIX_FADV_WILLNEED);

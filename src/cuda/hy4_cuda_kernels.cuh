@@ -2158,8 +2158,8 @@ static int hy4_fwd_moe_ffn_streamed(hy4_fwd_arena &arena, float *out /* device [
      *      probability reaches `top_p * wsum` (or relative weight >= `min_rel_w`).
      *   3. Renormalizes kept weights to preserve exact `routed_scaling` sum. */
     static int moe_fast_cfg = -1;
-    static uint32_t moe_min_k = 5;
-    static float moe_top_p = 0.85f, moe_min_rel_w = 0.07f;
+    static uint32_t moe_min_k = 4;
+    static float moe_top_p = 0.80f, moe_min_rel_w = 0.08f;
     if (moe_fast_cfg < 0) {
         const char *mf = getenv("HY4_MOE_FAST");
         if (mf && *mf) moe_fast_cfg = atoi(mf) != 0 ? 1 : 0;

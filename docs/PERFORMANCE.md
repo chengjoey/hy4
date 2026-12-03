@@ -234,3 +234,15 @@ three 0-ULP bit-exact opt-in capabilities were added:
   `-32%` decode wall time in the same midday storage window: `5.82-6.67` ->
   **`4.51 s/token`**, min **`2.76 s/token`** with `HY4_EXPERT_CACHE_GIB=6.0`
   [`366` slots, peak VRAM `14,337 MiB`] + `HY4_HOST_EXPERT_CACHE_GIB=12`).
+- **Host L2 zero-disk cache-bonus + Core-First `min_k=4` in `--fast` (2026-12-03)**:
+  extending `hy4_gpu_stream_expert_cache_has_batch()` to include Host RAM L2 hits
+  (`0` disk I/O) and tightening `--fast` Core-First decode defaults to
+  `min_k=4, top_p=0.80, min_rel_w=0.08` cut disk `pack_reads` by **`-19.5%`**
+  (`7,117 -> 5,728`) and raised combined L1+L2 hit rate to **`63.7%-65.1%`**
+  (`52.0%` GPU L1 + `13.0%` Host L2 over 100 tokens), delivering a further
+  **`1.29x` decode speedup** under identical afternoon storage bandwidth
+  (`7.01 -> 5.44 s/token` on `N=24`; `4.36 s/token` over `100` tokens, min
+  **`2.73 s/token`**) while preserving fluent multi-turn Chinese through `pos=260`.
+  *(Note: multi-layer `L+1/L+2` `POSIX_FADV_WILLNEED` readahead was also tested
+  and rejected: on saturated ~500 MiB/s cloud block storage it competed with
+  demand `preadv` and lowered `eff_read` from `887` to `597 MiB/s`.)*
